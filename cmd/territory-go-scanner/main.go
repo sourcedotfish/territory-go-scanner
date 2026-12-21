@@ -26,7 +26,7 @@ import (
 	"strings"
 	"unicode"
 
-	pb "github.com/territory-dev/territory-go-scanner/pb"
+	pb "github.com/sourcedotfish/territory-go-scanner/pb"
 	"google.golang.org/protobuf/encoding/protodelim"
 	"google.golang.org/protobuf/proto"
 )

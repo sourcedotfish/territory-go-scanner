@@ -1,4 +1,4 @@
-module github.com/territory-dev/territory-go-scanner
+module github.com/sourcedotfish/territory-go-scanner
 
 go 1.26.4
 
