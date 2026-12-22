@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/pprof"
+	"sort"
 	"syscall"
 	"path/filepath"
 	"strings"
@@ -110,7 +111,8 @@ type ModuleInfo struct {
 var cpuprofile = flag.String("cpuprofile", "", "write cpu profile to file")
 var memprofile = flag.String("memprofile", "", "write memory profile to file")
 var system = flag.Bool("system", false, "include non-local dependencies")
-var maxFileSize = flag.Int("maxfilesize", 500000, "skip source files larger than this (bytes)")
+var maxFileSize = flag.Int("maxfilesize", 10000000, "skip source files larger than this (bytes)")
+var maxFullSize = flag.Int("maxfullsize", 500000, "of source files larger than this (bytes), output only the declarations used elsewhere")
 
 func main() {
 	flag.Parse()
@@ -213,6 +215,9 @@ func main() {
 	}
 }
 
+// The source files read: all but the standard library's, to which there are no links.
+var parsedFiles = make(map[string]bool)
+
 type importerFunc func(path string) (*types.Package, error)
 
 func (f importerFunc) Import(path string) (*types.Package, error) { return f(path) }
@@ -291,6 +296,7 @@ func processAndStreamPackages(repoDir string, packages []Package, nodesWriter, i
 	packageInfos := make(map[string]pkginfo)
 	importPathToInfo := make(map[string]*pkginfo)
 	fileContents := make(map[string][]byte)
+	large := make(largeFiles)
 
 	// Parse all files upfront (skip stdlib — use compiled export data for those)
 	log.Println("parsing")
@@ -343,6 +349,10 @@ func processAndStreamPackages(repoDir string, packages []Package, nodesWriter, i
 				}
 
 				fileContents[fullPath] = src
+				parsedFiles[fullPath] = true
+				if fi.Size() > int64(*maxFullSize) {
+					large[fullPath] = &largeFile{file: f, src: src, used: make(map[ast.Decl]bool)}
+				}
 			}
 		}
 		packageInfos[pkg.Dir] = pi
@@ -352,7 +362,8 @@ func processAndStreamPackages(repoDir string, packages []Package, nodesWriter, i
 
 	// Caching importer: reuse pre-parsed ASTs, type-check each package at most once
 	typeChecked := make(map[string]*types.Package)
-	gcImp := importer.Default()
+	// with an fset of its own, its positions would be taken for ones in our files
+	gcImp := importer.ForCompiler(fset, "gc", nil)
 
 	var conf types.Config
 	conf = types.Config{
@@ -386,9 +397,8 @@ func processAndStreamPackages(repoDir string, packages []Package, nodesWriter, i
 		log.Printf("package [%d/%d]: %s", pkgCtr, len(packages), pkgDir)
 
 		info := &types.Info{
-			Types: make(map[ast.Expr]types.TypeAndValue),
-			Defs:  make(map[*ast.Ident]types.Object),
-			Uses:  make(map[*ast.Ident]types.Object),
+			Defs: make(map[*ast.Ident]types.Object),
+			Uses: make(map[*ast.Ident]types.Object),
 		}
 
 		// regular + in-package test files
@@ -400,8 +410,11 @@ func processAndStreamPackages(repoDir string, packages []Package, nodesWriter, i
 
 		for _, f := range allFiles {
 			filename := fset.File(f.Pos()).Name()
-			if src, ok := fileContents[filename]; ok {
-				err := processAndStreamFile(repoDir, fset, f, info, src, nodesWriter, indexWriter)
+			if lf, ok := large[filename]; ok {
+				lf.info = info
+			} else if src, ok := fileContents[filename]; ok {
+				large.markUses(fset, f, info)
+				err := processAndStreamFile(repoDir, fset, f, f.Decls, info, src, nodesWriter, indexWriter)
 				if err != nil {
 					log.Printf("Error processing file %s: %v", filename, err)
 				}
@@ -417,8 +430,11 @@ func processAndStreamPackages(repoDir string, packages []Package, nodesWriter, i
 
 			for _, f := range pi.xtestFiles {
 				filename := fset.File(f.Pos()).Name()
-				if src, ok := fileContents[filename]; ok {
-					err := processAndStreamFile(repoDir, fset, f, info, src, nodesWriter, indexWriter)
+				if lf, ok := large[filename]; ok {
+					lf.info = info
+				} else if src, ok := fileContents[filename]; ok {
+					large.markUses(fset, f, info)
+					err := processAndStreamFile(repoDir, fset, f, f.Decls, info, src, nodesWriter, indexWriter)
 					if err != nil {
 						log.Printf("Error processing file %s: %v", filename, err)
 					}
@@ -427,17 +443,18 @@ func processAndStreamPackages(repoDir string, packages []Package, nodesWriter, i
 		}
 	}
 
-	return nil
+	return large.process(repoDir, fset, nodesWriter, indexWriter)
 }
 
-func processAndStreamFile(repoDir string, fset *token.FileSet, f *ast.File, info *types.Info, src []byte, nodesWriter, indexWriter io.Writer) error {
+func processAndStreamFile(repoDir string, fset *token.FileSet, f *ast.File, decls []ast.Decl, info *types.Info, src []byte, nodesWriter, indexWriter io.Writer) error {
 	var fileNodeWriter TokenWriter
+	fileTokens := scanTokens(fset.File(f.Pos()), src)
 
-	for _, decl := range f.Decls {
+	for _, decl := range decls {
 		var node *pb.Node
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
-			node = generateNode(repoDir, fset, d, info, src)
+			node = generateNode(repoDir, fset, d, info, src, fileTokens)
 			if node != nil {
 				if err := writeNodeToStream(node, nodesWriter); err != nil {
 					return fmt.Errorf("failed to write node: %v", err)
@@ -454,7 +471,7 @@ func processAndStreamFile(repoDir string, fset *token.FileSet, f *ast.File, info
 		case *ast.GenDecl:
 			// fmt.Printf("%#v\n", d)
 			if d.Tok == token.VAR || d.Tok == token.CONST || d.Tok == token.TYPE {
-				node = generateNode(repoDir, fset, d, info, src)
+				node = generateNode(repoDir, fset, d, info, src, fileTokens)
 				if node != nil {
 					if err := writeNodeToStream(node, nodesWriter); err != nil {
 						return fmt.Errorf("failed to write node: %v", err)
@@ -548,7 +565,7 @@ func writeIndexItemToStream(item *pb.IndexItem, writer io.Writer) error {
 	return err
 }
 
-func generateNode(repoDir string, fset *token.FileSet, decl ast.Node, info *types.Info, src []byte) *pb.Node {
+func generateNode(repoDir string, fset *token.FileSet, decl ast.Node, info *types.Info, src []byte, fileTokens []scannedToken) *pb.Node {
 	var kind pb.NodeKind
 	var start, end token.Pos
 
@@ -604,16 +621,31 @@ func generateNode(repoDir string, fset *token.FileSet, decl ast.Node, info *type
 	}
 
 	// Generate tokens
-	node.Tokens = generateTokens(repoDir, fset, decl, src, start, end, startPos.Offset, info)
+	node.Tokens = generateTokens(repoDir, fset, decl, src, fileTokens, start, end, startPos.Offset, info)
 
 	return node
 }
 
-func generateTokens(repoDir string, fset *token.FileSet, decl ast.Node, src []byte, start, end token.Pos, nodeStartOffset int, info *types.Info) []*pb.Token {
-	var tokens []*pb.Token
+type scannedToken struct {
+	pos token.Pos
+	tok token.Token
+}
+
+func scanTokens(file *token.File, src []byte) []scannedToken {
+	var tokens []scannedToken
 	var s scanner.Scanner
-	file := fset.File(start)
 	s.Init(file, src, nil, scanner.ScanComments)
+	for {
+		pos, tok, _ := s.Scan()
+		if tok == token.EOF {
+			return tokens
+		}
+		tokens = append(tokens, scannedToken{pos, tok})
+	}
+}
+
+func generateTokens(repoDir string, fset *token.FileSet, decl ast.Node, src []byte, fileTokens []scannedToken, start, end token.Pos, nodeStartOffset int, info *types.Info) []*pb.Token {
+	var tokens []*pb.Token
 
 	// Create a map of positions to identifiers
 	posToIdent := make(map[token.Pos]*ast.Ident)
@@ -625,13 +657,11 @@ func generateTokens(repoDir string, fset *token.FileSet, decl ast.Node, src []by
 	})
 
 	lastOffset := fset.Position(start).Offset
-	for {
-		pos, tok, _ := s.Scan()
+	first := sort.Search(len(fileTokens), func(i int) bool { return fileTokens[i].pos >= start })
+	for _, t := range fileTokens[first:] {
+		pos, tok := t.pos, t.tok
 		if pos >= end {
 			break
-		}
-		if pos < start {
-			continue
 		}
 
 		position := fset.Position(pos)
@@ -697,7 +727,7 @@ func makeHref(info *types.Info, fset *token.FileSet, repoDir string, ident *ast.
 	}
 
 	defPos := fset.PositionFor(obj.Pos(), false)
-	if defPos.Filename == "" {
+	if !parsedFiles[defPos.Filename] {
 		return nil
 	}
 
